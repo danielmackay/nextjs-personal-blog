@@ -1,0 +1,501 @@
+---
+title: 'EF Core 11 - The Features Actually Worth Upgrading For'
+date: '2026-12-09'
+tags: ['dotnet', 'entity-framework', 'ef-core', 'csharp', 'azure']
+draft: true
+summary: 'I upgraded my EF Core samples repo to .NET 11 and wrote a self-checking sample for every major EF Core 11 feature. Here are the ones I think are worth upgrading for: leaner LINQ translations, migrations that catch branch conflicts, complex types that finally work with inheritance, and vector, full-text and hybrid search in SQL Server. Plus the 11.0.0 bugs I hit along the way.'
+images: ['/static/images/ef-core-11-the-features-actually-worth-upgrading-for/banner.png']
+layout: PostLayout
+---
+
+![Banner](/static/images/ef-core-11-the-features-actually-worth-upgrading-for/banner.png)
+
+<TOCInline toc={props.toc} exclude="Overview" toHeading={3} />
+
+## Introduction
+
+Every November (well, most Novembers 😉) I go through the same ritual. A new .NET version drops, and I upgrade my [EF Core samples repo](https://github.com/danielmackay/dotnet-ef-core-samples) to see what the EF team has been up to.
+
+This year it was .NET 11 (released 10 November 2026) and EF Core 11. The upgrade turned into a bigger job than usual. I moved the repo to .NET 11 and Aspire 17, swapped the plain SQL Server container for the new Azure SQL Database container (so I could run the vector search features), added a Cosmos DB emulator, and wrote seven new samples covering the big EF Core 11 features.
+
+Each new sample checks its own results. It runs the feature, asserts on the result and on a distinguishing fragment of the generated SQL, and exits non-zero if anything fails. A `run-samples.sh` script runs the lot:
+
+<figure>
+  <img
+    src="/static/images/ef-core-11-the-features-actually-worth-upgrading-for/run-samples.png"
+    alt="Terminal output of run-samples.sh listing 37 EF Core samples, each with a PASS result and exit code 0, ending in 37 passed, 0 failed"
+  />
+  <figcaption>Figure: Every sample passing against the Azure SQL Database container and Cosmos DB emulator</figcaption>
+</figure>
+
+37 out of 37. Neat!
+
+The [full list of what's new](https://learn.microsoft.com/en-us/ef/core/what-is-new/ef-core-11.0/whatsnew) is long, so I won't walk through all of it. Instead, I'll cover the four areas I think are actually worth upgrading for, then finish with a list of smaller things and breaking changes you should know about.
+
+_NOTE: .NET 11 is an STS (Standard Term Support) release with two years of support. If you're on .NET 10 LTS and happy there, that's a perfectly reasonable place to stay. EF Core 11 requires .NET 11, so you can't pick it up without moving the runtime too._
+
+## Prerequisites
+
+If you want to run the samples yourself:
+
+- .NET 11 SDK
+- Docker (the AppHost pulls the Azure SQL Database container, about 2.2 GB, and the Cosmos DB emulator)
+- The [samples repo](https://github.com/danielmackay/dotnet-ef-core-samples)
+
+Run `dotnet tool restore` once to get the pinned `dotnet-ef` 11.0.0, start the AppHost, then run any sample with `dotnet run --project <SampleName>`.
+
+_NOTE: The Azure SQL Database container is in public preview and is for dev/test only. I'm using it because EF Core 11's `VECTOR_SEARCH()` syntax doesn't run on boxed SQL Server 2025 yet. More on that below._
+
+## 1. LINQ Translations
+
+This is the least flashy section, and the one I think most people will benefit from. You don't need to change any code to get most of it. Upgrade, and your queries get better.
+
+### Leaner SQL for To-One Joins
+
+Consider a pretty normal query. A blog has an owner (a to-one navigation) and posts (a collection):
+
+```csharp
+var blogs = await db.Blogs
+    .Include(b => b.Owner)
+    .Include(b => b.Posts)
+    .AsSplitQuery()
+    .ToListAsync();
+```
+
+With split queries, EF used to join `Owner` again in the second query (the one that loads `Posts`) and add the owner's key to the `ORDER BY`. Why? There was no need. The owner was already loaded by the first query.
+
+EF Core 11 drops that join, so the posts query now orders by the blog key alone:
+
+```sql
+SELECT [p].[Id], [p].[BlogId], [p].[Title], [b].[Id]
+FROM [Blogs] AS [b]
+INNER JOIN [Posts] AS [p] ON [b].[Id] = [p].[BlogId]
+ORDER BY [b].[Id]
+```
+
+Single queries get a similar fix. EF used to add the owner's key to the `ORDER BY` (`ORDER BY [b].[Id], [p].[Id]`), even though the blog's key already determines the owner through the foreign key. Now it's just `ORDER BY [b].[Id]`.
+
+The EF team measured roughly 29% faster split queries and 22% faster single queries in their benchmark. For a change you get for free, I'll take it.
+
+### `FullJoin`
+
+.NET 10 gave us `LeftJoin` and `RightJoin`. .NET 11 completes the set with `FullJoin`, and EF Core 11 translates it to SQL `FULL JOIN`:
+
+```csharp
+var rows = await db.Customers
+    .FullJoin(
+        db.Orders,
+        c => c.Id,
+        o => o.CustomerId,
+        (c, o) => new
+        {
+            Customer = c != null ? c.Name : null,
+            OrderId = o != null ? (int?)o.Id : null
+        })
+    .ToListAsync();
+```
+
+Both sides can be `null`, so you need null checks in the result selector. The customer with no orders and the order with no customer both come back.
+
+I'll be honest, I don't write full outer joins very often. But they turn out to be exactly what you need for hybrid search, which we'll get to later. 😉
+
+### `MaxBy` and `MinBy`
+
+How many times have you written this?
+
+```csharp
+var busiest = await db.Blogs
+    .OrderByDescending(b => b.Posts.Count())
+    .FirstOrDefaultAsync();
+```
+
+EF Core 11 translates `MaxBy` and `MinBy`, along with new `MaxByAsync` and `MinByAsync` methods:
+
+```csharp
+var busiest = await db.Blogs.MaxByAsync(b => b.Posts.Count());
+var quietest = await db.Blogs.MinByAsync(b => b.Posts.Count());
+```
+
+Both become a single `SELECT TOP(1) ... ORDER BY` query. Same SQL as before, but the code now says what it means.
+
+### GroupBy Fixes
+
+Two GroupBy shapes that used to hurt now work properly.
+
+The first is "top row per group, then a navigation". This used to fail with `Translation of member 'Blog' failed`:
+
+```csharp
+var topBlogs = await db.Posts
+    .GroupBy(p => p.Category)
+    .Select(g => g.OrderByDescending(p => p.Likes).First())
+    .Select(p => new { p.Category, TopBlog = p.Blog.Name })
+    .ToListAsync();
+```
+
+EF Core 11 picks the top row with `ROW_NUMBER() OVER(PARTITION BY ...)` and joins `Blogs` to reach the navigation. One query, all on the server.
+
+The second is aggregating over a reference navigation, like `g.Sum(p => p.Blog.Rating)`. That used to translate to a correlated subquery that scanned the table again for every group. Now EF joins `Blogs` before grouping and emits `SUM([b].[Rating]) ... GROUP BY`. Much better.
+
+### No-Op CASTs Removed
+
+This one is subtle but I really like it. If you use value objects with value converters (I do, a lot), you've probably generated SQL like this without noticing:
+
+```sql
+WHERE CAST([c].[Email] AS nvarchar(max)) LIKE N'alice%'
+```
+
+`Email` is already `nvarchar(max)`, so that cast does nothing. Worse, a function wrapped around a column stops SQL Server from using an index on it. EF Core 11 strips these no-op casts:
+
+```sql
+WHERE [c].[Email] LIKE N'alice%'
+```
+
+Sample: [LinqTranslations11](https://github.com/danielmackay/dotnet-ef-core-samples/tree/main/LinqTranslations11)
+
+## 2. Migrations
+
+If you've worked on a team with EF migrations, you've been burnt by at least one of the problems in this section. I know I have.
+
+### Merge Conflicts on Purpose
+
+Here's the scenario. Two developers each add a migration on their own branch. Git merges the model snapshot cleanly, because each branch changed different lines. It compiles. Everyone is happy. Then someone runs the migrations and finds the two were generated without knowing about each other, and the snapshot is now out of step with the model.
+
+EF Core 11 fixes this in the dumbest, most effective way possible. The model snapshot now records the latest migration ID:
+
+```csharp
+[DbContext(typeof(CatalogDbContext))]
+partial class CatalogDbContextModelSnapshot : ModelSnapshot
+{
+    // If you encounter a merge conflict in the line below, it means you need to
+    // discard one of the migration branches and recreate its migrations on top of
+    // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
+    public override string LastMigrationId => "20261113215331_AddProductRating";
+```
+
+Both branches change that same line, so git reports a conflict and you have to deal with it. The fix is to keep one branch's migrations, `dotnet ef migrations remove` the other's, and add them again on top.
+
+IMO this is the single most useful feature in the release. It turns a silent runtime problem into a loud merge-time one.
+
+### Excluding Foreign Keys from Migrations
+
+Sometimes you want EF to know about a relationship without the database enforcing it. The classic examples are principal rows that arrive later from another system, or a legacy database you're mapping over.
+
+EF Core 11 adds `ExcludeForeignKeyFromMigrations()`:
+
+```csharp
+modelBuilder.Entity<Product>()
+    .HasOne(p => p.Supplier)
+    .WithMany(s => s.Products)
+    .HasForeignKey(p => p.SupplierId)
+    .ExcludeForeignKeyFromMigrations();
+```
+
+The migration creates the table with no FK constraint, but still creates the index on `SupplierId`. `Include` and navigations work as usual, and a product with a `SupplierId` that doesn't exist yet saves without error.
+
+_NOTE: EF still treats the relationship as required if the FK isn't nullable. That means `Include(p => p.Supplier)` uses an `INNER JOIN` and silently drops products whose supplier is missing. Make the FK nullable if orphaned rows should come back._
+
+### `dotnet ef` Gets a Config File
+
+How many times have you typed this?
+
+```bash
+dotnet ef migrations add Foo --project src/Infrastructure --startup-project src/WebApi --context AppDbContext
+```
+
+`dotnet ef` now reads defaults from `.config/dotnet-ef.json`, searching up from the current folder:
+
+```json
+{
+  "project": "src/Infrastructure",
+  "startupProject": "src/WebApi",
+  "context": "AppDbContext"
+}
+```
+
+Now it's just `dotnet ef migrations add Foo`, from anywhere in the repo. Command-line options still win. This is a big win. It removes a lot of boilerplate every time you run a CLI command, especially in a Clean Architecture solution where the DbContext and startup project live in different places.
+
+### Smaller CLI Wins
+
+- `--context "*"` runs a command for every DbContext in the project. Supported by `migrations list`, `migrations script`, `database update` and `database drop`.
+- `migrations remove --offline` removes the last migration without connecting to the database. Only use it when you know the migration hasn't been applied.
+- `--connection` on `migrations remove` and `database drop` lets you point at a different database to the one in `OnConfiguring`.
+- `database update <name> --add` scaffolds, compiles and applies a migration in one step.
+
+_NOTE: In EF Core 11.0.0 a couple of these are buggy. `migrations list --context "*"` fails with `No DbContext named '*' was found` (`script`, `update` and `drop` work fine). `database update --add` only works for a context's first migration. For later ones it scaffolds against an empty model and fails trying to recreate existing tables. Stick with `migrations add` + `database update` for now._
+
+Also worth knowing: the `Microsoft.EntityFrameworkCore.Tools` package no longer brings in `Microsoft.EntityFrameworkCore.Design`, so add that reference directly. And I recommend pinning `dotnet-ef` in a tool manifest (`dotnet-tools.json`) so the whole team runs the same version.
+
+Sample: [Migrations11](https://github.com/danielmackay/dotnet-ef-core-samples/tree/main/Migrations11)
+
+## 3. Complex Types
+
+Complex types arrived in EF Core 8 (I covered them in my [EF Core 8 post](/blog/ef-core-8-exploring-mustknow-key-features)) and EF Core 10 let us map them to JSON columns. They're my preferred way to model DDD value objects. But they had gaps that kept pushing me back to owned entities. EF Core 11 closes most of them.
+
+### TPT and TPC Inheritance
+
+EF Core 10 rejected complex types on entities in TPT (table-per-type) or TPC (table-per-concrete-type) hierarchies. Now they just work, including complex types mapped to JSON:
+
+```csharp
+modelBuilder.Entity<Animal>().UseTptMappingStrategy().ToTable("Animals");
+modelBuilder.Entity<Dog>().ToTable("Dogs");
+modelBuilder.Entity<Animal>().ComplexProperty(a => a.Details);
+modelBuilder.Entity<Dog>().ComplexProperty(d => d.Extras, b => b.ToJson());
+
+modelBuilder.Entity<Vehicle>().UseTpcMappingStrategy();
+modelBuilder.Entity<Car>().ToTable("Cars");
+modelBuilder.Entity<Vehicle>().ComplexProperty(v => v.Spec);
+```
+
+With TPT, the `Details_*` columns live in `Animals` and the `Extras` JSON column lives in `Dogs`. With TPC there's no `Vehicles` table, so the `Spec_*` columns are repeated in each concrete table.
+
+### Nested `Property()` Lambdas
+
+A small quality-of-life fix. Before EF Core 11:
+
+```csharp
+modelBuilder.Entity<Vehicle>()
+    .ComplexProperty(v => v.Spec, b => b.Property(s => s.Make).HasMaxLength(50));
+```
+
+Now:
+
+```csharp
+modelBuilder.Entity<Vehicle>()
+    .Property(v => v.Spec.Make)
+    .HasMaxLength(50);
+```
+
+Less is more.
+
+### Keys and Indexes on Value Objects
+
+This is the one I've wanted for a while. You can now put keys and indexes on properties inside complex types:
+
+```csharp
+modelBuilder.Entity<Customer>().HasKey(c => c.Number.Value);          // key inside a value object
+modelBuilder.Entity<Customer>().HasIndex(c => c.Address.PostalCode);  // index by lambda
+modelBuilder.Entity<Customer>().HasIndex("Address.Street");           // index by name
+```
+
+```sql
+CONSTRAINT [PK_Customers] PRIMARY KEY ([Number_Value])
+CREATE INDEX [IX_Customers_Address_PostalCode] ON [Customers] ([Address_PostalCode]);
+```
+
+A primary key on a value object is a nice option for strongly typed IDs.
+
+And if the complex type is mapped to a native `json` column on SQL Server 2025, an index on a path inside it becomes a real JSON index:
+
+```csharp
+modelBuilder.Entity<Customer>()
+    .ComplexProperty(c => c.Contact, b => b.ToJson().HasColumnType("json"));
+modelBuilder.Entity<Customer>().HasIndex("Contact.Address.City");
+```
+
+```sql
+CREATE JSON INDEX [IX_Customers_Contact_Address_City]
+ON [Customers]([Contact]) FOR (N'$.Address.City');
+```
+
+_NOTE: In EF Core 11.0.0, `migrations add` writes `HasKey("Value")` instead of `HasKey("Number.Value")` to the model snapshot and designer file for a complex-property key, and `Migrate()` then fails. I hand-fixed both files in the sample. The migration's `Up()` code is correct._
+
+_NOTE: SQL Server only allows one JSON index per `json` column, and it rejects `[]` collection paths (`Lines[].Sku` → `$[*].Sku`) even though EF will happily generate them. Cosmos DB accepts them._
+
+Sample: [ComplexTypes11](https://github.com/danielmackay/dotnet-ef-core-samples/tree/main/ComplexTypes11)
+
+## 4. Vector, Full-Text and Hybrid Search
+
+This is the headline feature for anyone building RAG (Retrieval-Augmented Generation) apps on SQL Server. It's also where I hit the most bugs.
+
+### Vector Search
+
+EF Core 10 gave us `EF.Functions.VectorDistance()` for exact searches. EF Core 11 adds vector indexes and approximate nearest-neighbour search through SQL Server's `VECTOR_SEARCH()` function.
+
+Create the index in your model, and migrations do the rest:
+
+```csharp
+modelBuilder.Entity<Article>()
+    .Property(a => a.Embedding)
+    .HasColumnType("vector(1536)");
+
+modelBuilder.Entity<Article>()
+    .HasVectorIndex(a => a.Embedding)
+    .HasMetric("cosine");
+```
+
+Then search with `VectorSearch()`:
+
+```csharp
+var results = await db.Articles
+    .VectorSearch(a => a.Embedding, queryEmbedding, "cosine")
+    .OrderBy(r => r.Distance)
+    .Take(3)
+    .WithApproximate()
+    .ToListAsync();
+
+foreach (var (article, distance) in results)
+    Console.WriteLine($"{distance:F4} {article.Title}");
+```
+
+```sql
+SELECT TOP(@p1) WITH APPROXIMATE [a].[Id], [a].[Body], [a].[Title], [v].[Distance]
+FROM VECTOR_SEARCH(
+    TABLE = [Articles] AS [a],
+    COLUMN = [Embedding],
+    SIMILAR_TO = @p,
+    METRIC = 'cosine'
+) AS [v]
+ORDER BY [v].[Distance]
+```
+
+Leave out `WithApproximate()` and you get an exact search that compares every row. `WithApproximate()` must come after `Take()`.
+
+There's also a nice performance change. Vector columns are no longer loaded when you load an entity. Embeddings are big and you rarely need them once they're stored, so this makes sense. The EF team measured roughly 9x faster locally and 22x faster against a remote database. If you do need the vector, project it explicitly.
+
+There were quite a few gotchas getting this sample working:
+
+_NOTE: The vector search APIs are experimental. They raise compile error `EF9105` until you opt in with `<NoWarn>$(NoWarn);EF9105</NoWarn>`._
+
+_NOTE: EF Core 11 generates the latest `VECTOR_SEARCH()` syntax (`TOP(n) WITH APPROXIMATE`). Azure SQL Database supports it. Boxed SQL Server 2025 (up to CU11 at the time of writing) doesn't, and fails with `Incorrect syntax near 'APPROXIMATE'`. On SQL Server 2025, stick with `VectorDistance()` for now._
+
+_NOTE: Azure SQL won't build a vector index on fewer than 100 rows, and on a small table the optimiser scans the table anyway. I had to seed 5,000 rows (with distinct embeddings) before the sample actually used a `Vector Index Seek`. For a brand new table, add the index in a later migration._
+
+_NOTE: The docs show `HasVectorIndex(b => b.Embedding, "cosine")`, but the second argument is the index **name**, not the metric. Use `HasMetric()`._
+
+_NOTE: An unloaded `SqlVector<float>` is a struct, so it's `default`, not `null`. Check `Length == 0`. In SqlClient 7.1, `IsNull` returns `false` for the default value._
+
+### Full-Text Search
+
+Full-text search has been around in SQL Server forever, but EF never really supported it beyond `EF.Functions.FreeText()` and `Contains()`. EF Core 11 lets you declare full-text indexes in the model and query with the table-valued functions, which return a relevance rank:
+
+```csharp
+modelBuilder.Entity<Article>()
+    .HasFullTextIndex(a => new { a.Title, a.Contents })
+    .UseKeyIndex("PK_Articles")
+    .UseCatalog("ftCatalog");
+```
+
+`FreeTextTable` matches on meaning (stemming and thesaurus), so "growing vegetables" also finds "grow" and "vegetable":
+
+```csharp
+var results = await db.Articles
+    .Join(db.Articles.FreeTextTable<Article, int>("growing vegetables"),
+        a => a.Id, f => f.Key, (a, f) => new { a.Title, f.Rank })
+    .OrderByDescending(x => x.Rank)
+    .ToListAsync();
+```
+
+`ContainsTable` takes a full search condition, so you get prefix terms, `NEAR`, boolean operators and weights:
+
+```csharp
+db.Articles
+    .ContainsTable<Article, int>("ISABOUT(carrots WEIGHT(0.9), fruit WEIGHT(0.1))", a => a.Contents)
+    .Join(db.Articles, c => c.Key, a => a.Id, (c, a) => new { a.Title, c.Rank })
+    .OrderByDescending(x => x.Rank);
+```
+
+_NOTE: In EF Core 11.0.0, `HasFullTextCatalog()` breaks migrations (`Cannot scaffold C# literals of type 'SqlServerFullTextCatalog'`, [dotnet/efcore#39599](https://github.com/dotnet/efcore/issues/39599)). I left the catalog out of the model and hand-added `CREATE FULLTEXT CATALOG` to the migration with `suppressTransaction: true`._
+
+_NOTE: The docs' example reads `r.Value` off the result, but `FullTextSearchResult<TKey>` only has `Key` and `Rank`, so you join back to the table. You also need the explicit type arguments, as C# can't infer the key type._
+
+_NOTE: SQL Server populates the full-text index in the background, so a query straight after `SaveChanges()` can miss rows. The sample polls `FULLTEXTCATALOGPROPERTY(..., 'PopulateStatus')` until it's idle._
+
+### Hybrid Search
+
+So we have two kinds of search. Full-text matches words. Vector search matches meaning. Which one should you use? Both!
+
+Full-text search for "vegetables" finds articles that say "vegetables", but not one about eating your greens. Vector search finds the greens article, but can miss an article that has the exact word. Hybrid search runs both and merges the results. It's a common way to fetch documents for RAG.
+
+The merge is where `FullJoin` earns its place. An article found by only one search still comes back, with NULLs for the other side. But the two rankings are on different scales (full-text `RANK` is an integer where higher is better, cosine distance runs 0 to 2 where lower is better), so you can't add them together.
+
+The standard answer is RRF (Reciprocal Rank Fusion). Instead of the raw score, you use each article's **position** in each list:
+
+```text
+score = sum over the lists that found the article: 1 / (60 + position)
+```
+
+An article found by both lists gets two terms, so it beats an article that's first in only one. Here's the merge from the sample:
+
+```csharp
+fullText
+    .FullJoin(vector, t => t.Id, v => v.Id, (t, v) => new
+    {
+        Title = t.Title ?? v.Title ?? string.Empty,
+        FullTextPosition = t.Id == null ? null : t.Position,
+        VectorPosition = v.Id == null ? null : v.Position,
+    })
+    .Select(x => new
+    {
+        x.Title,
+        Score = (x.FullTextPosition == null ? 0.0 : 1.0 / (60 + x.FullTextPosition.Value))
+              + (x.VectorPosition == null ? 0.0 : 1.0 / (60 + x.VectorPosition.Value)),
+    })
+    .OrderByDescending(x => x.Score);
+```
+
+The whole thing, both searches plus the merge and scoring, runs on the server as one SQL statement.
+
+| Article                    | Full-text position | Vector position | RRF score |
+| -------------------------- | ------------------ | --------------- | --------- |
+| Growing vegetables at home | 1                  | 1               | 0.0328    |
+| Healthy eating             | -                  | 2               | 0.0161    |
+| Winter soup                | 2                  | -               | 0.0161    |
+| Fruit salad                | -                  | 3               | 0.0159    |
+
+_NOTE: The EF Core docs' hybrid example scores with `1.0 / (k + f.Rank)` and `1.0 / (k + v.Distance)`. That's not RRF. A better full-text match has a higher rank, so it gets a lower score. Use positions. EF can't translate `ROW_NUMBER()` here, so the sample computes each position as "1 + the number of rows that rank better", which translates to a `COUNT(*)` subquery._
+
+_NOTE: Project scalar columns through the `FullJoin`, not entities. In 11.0.0, selecting entities with ternaries (as the docs do) generates valid SQL, then throws `Cannot read the Value property of a Nullable object` when one side is missing._
+
+Would I use this in production today? Not yet. The APIs are experimental and boxed SQL Server 2025 can't run the approximate query. But if you're on Azure SQL and building RAG, it's well worth a prototype. Having retrieval in the same LINQ query as the rest of your data is really nice.
+
+Samples: [VectorSearch](https://github.com/danielmackay/dotnet-ef-core-samples/tree/main/VectorSearch), [FullTextSearch](https://github.com/danielmackay/dotnet-ef-core-samples/tree/main/FullTextSearch)
+
+## Other Things Worth Knowing
+
+These didn't make my top four.
+
+- JSON functions: `EF.Functions.JsonPathExists()` (SQL Server 2022+) and `EF.Functions.JsonContains()`. At compatibility level 170 (SQL Server 2025), `Contains()` over a primitive collection translates to `JSON_CONTAINS` instead of `OPENJSON`. Sample: [JsonFunctions](https://github.com/danielmackay/dotnet-ef-core-samples/tree/main/JsonFunctions)
+- Temporal tables: period start and end columns can now be regular CLR properties instead of shadow properties, so `e.PeriodStart` works in your queries and projections. Sample: [TemporalTables](https://github.com/danielmackay/dotnet-ef-core-samples/tree/main/TemporalTables)
+- Cosmos DB: complex types are fully supported, saves use transactional batches by default (`AutoTransactionBehavior`), there's bulk execution (`BulkExecutionEnabled()`), session token management for read-your-writes across instances, and you can configure the indexing policy from the model. Sample: [CosmosDb](https://github.com/danielmackay/dotnet-ef-core-samples/tree/main/CosmosDb)
+- SQL Server now translates more `DateTimeOffset` members (`UtcDateTime`, `LocalDateTime`, `ToOffset()`, and so on) and `EF.Functions.DateTrunc()`.
+- On SQLite, `string.Join()` over an ordered collection translates to `group_concat(... ORDER BY ...)` (SQLite 3.44+).
+- A new analyser warns when you call `ToAsyncEnumerable()` on an EF query instead of `AsAsyncEnumerable()`.
+- `dotnet ef` now writes its logs to stderr, so you can pipe `migrations script` straight to a file.
+
+## Upgrade Gotchas
+
+The [breaking changes list](https://learn.microsoft.com/en-us/ef/core/what-is-new/ef-core-11.0/breaking-changes) is worth a read before you upgrade. The ones I think will catch the most people:
+
+| Change                                                         | What to do                                                                                                           |
+| -------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `UseSqlServer` now defaults to compatibility level 160         | On an older database, set `UseCompatibilityLevel(150)` or lower                                                     |
+| Microsoft.Data.SqlClient 7.0                                   | Entra ID auth needs the `Microsoft.Data.SqlClient.Extensions.Azure` package                                         |
+| `SqlVector<T>` properties aren't loaded by default             | Project them explicitly if you need them                                                                             |
+| Split queries throw on concurrent modifications                | Expect `DbQueryConcurrencyException` where EF used to silently drop child rows                                       |
+| `Migrate()` throws when no migrations are found                | Usually a sign you're pointing at the wrong assembly                                                                 |
+| Migration class names include the ID (`_20261118152232_AddBlog`)     | May trigger CA1707 if you analyse migrations                                                                         |
+| `Tools` no longer references `Design`                          | Add `Microsoft.EntityFrameworkCore.Design` directly                                                                  |
+| Owned JSON collections without a key are obsolete              | Move to complex collections                                                                                          |
+| Cosmos: Newtonsoft.Json replaced with System.Text.Json         | Unmapped JSON properties are no longer preserved on save, and sync APIs (`ToList()`, `SaveChanges()`) always throw |
+
+## Summary
+
+If you only pick up one thing from EF Core 11, make it the migrations changes. `LastMigrationId` turns a silent branch conflict into a merge conflict, and `.config/dotnet-ef.json` saves a lot of typing. For a team, that alone is worth the upgrade.
+
+The LINQ improvements come for free. Leaner to-one joins and no casts around your value objects mean faster queries without touching your code, and `FullJoin`, `MaxBy` and the GroupBy fixes are nice extras.
+
+Complex types now work with inheritance and support keys and indexes on value objects. I'm struggling to think of a reason to reach for owned entities any more.
+
+Search is the most impressive part and the least ready. Vector, full-text and hybrid search in LINQ is great to see, but it's experimental and rough in 11.0.0. Prototype it on Azure SQL, and wait a patch or two before betting production on it.
+
+All the samples are in the [repo](https://github.com/danielmackay/dotnet-ef-core-samples). Every one checks its own results, and the readmes go into more detail on each of the bugs above. Give it a try and let me know how you go.
+
+## Resources
+
+- [What's new in EF Core 11](https://learn.microsoft.com/en-us/ef/core/what-is-new/ef-core-11.0/whatsnew)
+- [EF Core 11 breaking changes](https://learn.microsoft.com/en-us/ef/core/what-is-new/ef-core-11.0/breaking-changes)
+- [Announcing .NET 11](https://devblogs.microsoft.com/dotnet/announcing-dotnet-11/)
+- [Vector search in the SQL Server EF Core provider](https://learn.microsoft.com/en-us/ef/core/providers/sql-server/vector-search)
+- [Resolving migration merge conflicts](https://aka.ms/efcore-docs-migrations-conflicts)
+- [EF Core CLI: configuration file](https://learn.microsoft.com/en-us/ef/core/cli/dotnet#configuration-file)
+- [dotnet-ef-core-samples](https://github.com/danielmackay/dotnet-ef-core-samples)
